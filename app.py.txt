@@ -1,0 +1,902 @@
+from functools import wraps
+
+from flask import (
+    Flask,
+    render_template,
+    request,
+    redirect,
+    session,
+    url_for,
+    flash
+)
+
+import sqlite3
+import os
+import secrets
+import serial
+import threading
+import time
+from datetime import datetime, timedelta
+
+from werkzeug.security import generate_password_hash, check_password_hash
+
+from register_face import register_user
+
+app = Flask(__name__)
+
+
+# ==================================================
+# LOGIN RATE LIMITING (brute-force protection)
+# In-memory, per-process. Tracks failed attempts keyed by BOTH the
+# client IP and the username being tried, so an attacker can't dodge
+# the limit just by rotating usernames from one IP, or trying one
+# username from many IPs in a small botnet (the per-username key still
+# catches that case).
+#
+# NOTE: this resets on process restart and is NOT shared across
+# multiple worker processes. Fine for a single-process Flask app like
+# this one; if you ever run under gunicorn with >1 worker, move this
+# state to something shared (Redis, sqlite table, etc).
+# ==================================================
+
+LOGIN_MAX_ATTEMPTS = 5                 # failed attempts allowed
+LOGIN_WINDOW = timedelta(minutes=5)    # ...within this rolling window
+LOGIN_LOCKOUT = timedelta(minutes=5)   # then locked out for this long
+
+_login_attempts_lock = threading.Lock()
+_login_attempts = {}  # key -> {"fails": [datetime, ...], "locked_until": datetime|None}
+
+
+def _login_rl_get(key):
+    entry = _login_attempts.get(key)
+    if entry is None:
+        entry = {"fails": [], "locked_until": None}
+        _login_attempts[key] = entry
+    return entry
+
+
+def _login_rl_check(*keys):
+    """Return (allowed: bool, retry_after_seconds: int). Blocked if ANY
+    key (IP, username) is currently locked out."""
+
+    now = datetime.utcnow()
+
+    with _login_attempts_lock:
+        for key in keys:
+            entry = _login_rl_get(key)
+            locked_until = entry["locked_until"]
+            if locked_until and now < locked_until:
+                return False, int((locked_until - now).total_seconds())
+
+    return True, 0
+
+
+def _login_rl_record_failure(*keys):
+    """Record a failed login attempt against each key; lock out any key
+    that has hit the threshold within the window."""
+
+    now = datetime.utcnow()
+
+    with _login_attempts_lock:
+        for key in keys:
+            entry = _login_rl_get(key)
+
+            # Drop attempts outside the rolling window.
+            entry["fails"] = [t for t in entry["fails"] if now - t < LOGIN_WINDOW]
+            entry["fails"].append(now)
+
+            if len(entry["fails"]) >= LOGIN_MAX_ATTEMPTS:
+                entry["locked_until"] = now + LOGIN_LOCKOUT
+                entry["fails"] = []  # reset counter once locked
+
+
+def _login_rl_record_success(*keys):
+    """Clear any tracked failures on a successful login."""
+
+    with _login_attempts_lock:
+        for key in keys:
+            entry = _login_rl_get(key)
+            entry["fails"] = []
+            entry["locked_until"] = None
+
+
+def _client_ip():
+    # Behind a reverse proxy, request.remote_addr would just be the
+    # proxy's IP. If this app ever sits behind nginx/etc, switch to
+    # reading X-Forwarded-For (with the proxy configured to set it
+    # safely) — left as remote_addr here since this is a direct-connect
+    # single-instance app.
+    return request.remote_addr or "unknown"
+app.secret_key = os.environ.get("LOCKER_SECRET_KEY", secrets.token_hex(32))
+DB = "locker.db"
+
+# SQLite's CURRENT_TIMESTAMP is always UTC, regardless of the server's
+# own clock/timezone. Vietnam is UTC+7, so every timestamp pulled from
+# the DB is converted in the template layer via this Jinja filter,
+# rather than relying on the server OS timezone (which may be wrong
+# or set to something else entirely).
+VN_OFFSET = timedelta(hours=7)
+
+
+@app.template_filter("vn_time")
+def vn_time(value, fmt="%H:%M:%S %d/%m/%Y"):
+    """Convert a SQLite UTC timestamp string (e.g. '2026-06-29 06:10:00')
+    into Vietnam local time for display. Returns the original value
+    unchanged if it can't be parsed (e.g. None or already-formatted text)."""
+
+    if not value:
+        return value
+
+    try:
+        dt_utc = datetime.strptime(str(value), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return value
+
+    dt_vn = dt_utc + VN_OFFSET
+    return dt_vn.strftime(fmt)
+
+try:
+
+    ser = serial.Serial(
+        "/dev/ttyUSB0",
+        115200,
+        timeout=1
+    )
+
+    print("UART Connected")
+
+except Exception:
+
+    ser = None
+
+    print("UART Not Found")
+
+# The STM32 firmware only understands 2 physical lockers right now:
+#   '1' -> open locker 1   'a' -> close locker 1 (button or web)
+#   '2' -> open locker 2   'b' -> close locker 2 (button or web)
+VALID_LOCKER_IDS = (1, 2)
+OPEN_CHAR = {1: "1", 2: "2"}
+CLOSE_CHAR = {1: "a", 2: "b"}
+
+# Only one process may own the serial port. send_uart()/read are both
+# called from multiple threads (Flask request threads + the listener
+# thread below), so all access goes through this lock.
+uart_lock = threading.Lock()
+
+
+def send_uart(data):
+
+    if ser is None:
+        return
+
+    try:
+
+        with uart_lock:
+            ser.write(data.encode())
+
+        print("UART:", data)
+
+    except Exception as e:
+
+        print(e)
+
+
+def get_db():
+    conn = sqlite3.connect(DB)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+# ==================================================
+# AUTH HELPERS
+# ==================================================
+
+def login_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if "username" not in session:
+            return redirect(url_for("login"))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def admin_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if "username" not in session:
+            return redirect(url_for("login"))
+        if session.get("role") != "admin":
+            return redirect(url_for("user_dashboard"))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def ensure_locker_row(cur, locker_id):
+    """Make sure a lockers table row exists for this locker_id."""
+    cur.execute(
+        "SELECT locker_id FROM lockers WHERE locker_id=?",
+        (locker_id,)
+    )
+    if cur.fetchone() is None:
+        cur.execute(
+            "INSERT INTO lockers(locker_id, status) VALUES(?, 'closed')",
+            (locker_id,)
+        )
+
+
+def write_log(cur, username, locker_id, action):
+    cur.execute(
+        """
+        INSERT INTO logs(username, locker_id, action)
+        VALUES(?,?,?)
+        """,
+        (username, locker_id, action)
+    )
+
+
+def set_locker_status(cur, locker_id, status, changed_by):
+    ensure_locker_row(cur, locker_id)
+    cur.execute(
+        """
+        UPDATE lockers
+        SET status=?, last_changed_by=?, last_changed_at=CURRENT_TIMESTAMP
+        WHERE locker_id=?
+        """,
+        (status, changed_by, locker_id)
+    )
+
+
+def record_locker_event(username, locker_id, action, status):
+    """Open its own short-lived DB connection and record one open/close
+    event. Used by code paths that don't already have a cursor handy,
+    such as the UART listener thread and the face-recognition API."""
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    set_locker_status(cur, locker_id, status, username)
+    write_log(cur, username, locker_id, action)
+
+    conn.commit()
+    conn.close()
+
+
+# ==================================================
+# UART LISTENER (background thread)
+# Physical buttons on the locker box do NOT go through Flask's
+# open/close routes — the STM32 just sends 'a' or 'b' on the wire the
+# moment someone presses a button. This thread is the only thing that
+# reads from the serial port, so it is the only place that can notice
+# those button presses and turn them into a log entry + status update.
+# ==================================================
+
+BUTTON_LOCKER_MAP = {
+    "a": 1,
+    "b": 2,
+}
+
+
+def uart_listener():
+
+    if ser is None:
+        return
+
+    while True:
+
+        try:
+
+            with uart_lock:
+                raw = ser.read(1)
+
+            if not raw:
+                time.sleep(0.05)
+                continue
+
+            char = raw.decode(errors="ignore")
+
+            locker_id = BUTTON_LOCKER_MAP.get(char)
+
+            if locker_id is not None:
+                print(f"UART RX (button): {char!r} -> locker {locker_id} closed")
+                record_locker_event("BUTTON", locker_id, "CLOSE", "closed")
+
+        except Exception as e:
+
+            print("UART listener error:", e)
+            time.sleep(1)
+
+
+if ser is not None:
+    threading.Thread(target=uart_listener, daemon=True).start()
+
+
+# ==================================================
+# LOGIN / LOGOUT
+# ==================================================
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+
+    if request.method == "POST":
+
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+
+        ip_key = f"ip:{_client_ip()}"
+        user_key = f"user:{username.lower()}" if username else None
+        rl_keys = (ip_key, user_key) if user_key else (ip_key,)
+
+        allowed, retry_after = _login_rl_check(*rl_keys)
+        if not allowed:
+            minutes = max(1, retry_after // 60)
+            flash(f"Too many failed attempts. Try again in about {minutes} minute(s).")
+            return redirect(url_for("login"))
+
+        conn = get_db()
+        cur = conn.cursor()
+
+        cur.execute(
+            "SELECT * FROM accounts WHERE username=?",
+            (username,)
+        )
+        account = cur.fetchone()
+        conn.close()
+
+        if account and check_password_hash(account["password"], password):
+
+            _login_rl_record_success(*rl_keys)
+
+            session.clear()
+            session["username"] = account["username"]
+            session["role"] = account["role"]
+            session["account_id"] = account["id"]
+            session["user_id"] = account["user_id"]
+
+            if account["role"] == "admin":
+                return redirect(url_for("index"))
+            return redirect(url_for("user_dashboard"))
+
+        _login_rl_record_failure(*rl_keys)
+        flash("Invalid username or password.")
+        return redirect(url_for("login"))
+
+    return render_template("login.html")
+
+
+@app.route("/logout")
+def logout():
+
+    session.clear()
+
+    return redirect(url_for("login"))
+
+
+# ==================================================
+# LOCKER OPEN / CLOSE
+# Shared logic, but access differs:
+#   - admin: can open/close ANY locker
+#   - user : can only open/close the locker tied to their own account
+# ==================================================
+
+def _locker_belongs_to_user(cur, locker_id, user_id):
+    cur.execute(
+        "SELECT id FROM users WHERE id=? AND locker_id=?",
+        (user_id, locker_id)
+    )
+    return cur.fetchone() is not None
+
+
+@app.route("/open/<int:locker_id>")
+@login_required
+def open_locker(locker_id):
+
+    if locker_id not in VALID_LOCKER_IDS:
+        flash("This locker does not exist on the physical device.")
+        if session["role"] == "admin":
+            return redirect(url_for("locker_control"))
+        return redirect(url_for("user_dashboard"))
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    if session["role"] != "admin":
+        if not _locker_belongs_to_user(cur, locker_id, session.get("user_id")):
+            conn.close()
+            return redirect(url_for("user_dashboard"))
+
+    send_uart(OPEN_CHAR[locker_id])
+
+    set_locker_status(cur, locker_id, "open", session["username"])
+    write_log(cur, session["username"], locker_id, "OPEN")
+
+    conn.commit()
+    conn.close()
+
+    if session["role"] == "admin":
+        return redirect(url_for("locker_control"))
+    return redirect(url_for("user_dashboard"))
+
+
+@app.route("/close/<int:locker_id>")
+@login_required
+def close_locker(locker_id):
+
+    if locker_id not in VALID_LOCKER_IDS:
+        flash("This locker does not exist on the physical device.")
+        if session["role"] == "admin":
+            return redirect(url_for("locker_control"))
+        return redirect(url_for("user_dashboard"))
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    if session["role"] != "admin":
+        if not _locker_belongs_to_user(cur, locker_id, session.get("user_id")):
+            conn.close()
+            return redirect(url_for("user_dashboard"))
+
+    send_uart(CLOSE_CHAR[locker_id])
+
+    set_locker_status(cur, locker_id, "closed", session["username"])
+    write_log(cur, session["username"], locker_id, "CLOSE")
+
+    conn.commit()
+    conn.close()
+
+    if session["role"] == "admin":
+        return redirect(url_for("locker_control"))
+    return redirect(url_for("user_dashboard"))
+
+
+# ==================================================
+# FACE RECOGNITION -> OPEN LOCKER (internal API)
+# nhandien.py no longer opens the serial port itself (only one process
+# may own /dev/ttyUSB0 at a time, and Flask's UART listener thread
+# already owns it). Instead it calls this endpoint over HTTP; Flask is
+# the single place that talks to the STM32 and writes logs/status.
+# Not linked from any UI — only meant to be called locally by
+# nhandien.py, so it skips the normal login session check but still
+# refuses anything outside the 2 real lockers.
+# ==================================================
+
+@app.route("/api/face_open/<int:locker_id>", methods=["POST"])
+def api_face_open(locker_id):
+
+    name = request.form.get("name", "Unknown")
+
+    if locker_id not in VALID_LOCKER_IDS:
+        return {"ok": False, "error": "invalid locker_id"}, 400
+
+    send_uart(OPEN_CHAR[locker_id])
+    record_locker_event(name, locker_id, "OPEN", "open")
+
+    return {"ok": True}
+
+
+# ==================================================
+# ADMIN: USER MANAGEMENT (index page)
+# ==================================================
+
+@app.route("/")
+@admin_required
+def index():
+
+    search_phone = request.args.get("search_phone", "")
+    sort = request.args.get("sort", "id")
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    query = """
+    SELECT
+        u.id,
+        u.name,
+        u.locker_id,
+        u.embedding_path,
+        u.registered,
+        u.phone,
+        a.username
+    FROM users u
+    LEFT JOIN accounts a ON a.user_id = u.id
+    """
+
+    params = []
+
+    if search_phone:
+        query += " WHERE u.phone LIKE ? "
+        params.append(f"%{search_phone}%")
+
+    if sort == "name":
+        query += " ORDER BY u.name ASC "
+    elif sort == "locker":
+        query += " ORDER BY u.locker_id ASC "
+    else:
+        query += " ORDER BY u.id DESC "
+
+    cur.execute(query, params)
+    users = cur.fetchall()
+
+    cur.execute("SELECT COUNT(*) FROM users")
+    total_users = cur.fetchone()[0]
+
+    cur.execute("SELECT COUNT(*) FROM users WHERE registered=1")
+    total_registered = cur.fetchone()[0]
+
+    conn.close()
+
+    return render_template(
+        "index.html",
+        users=users,
+        total_users=total_users,
+        total_registered=total_registered,
+        search_phone=search_phone,
+        sort=sort
+    )
+
+
+@app.route("/add", methods=["POST"])
+@admin_required
+def add_user():
+
+    name = request.form["name"].strip()
+    phone = request.form["phone"].strip()
+    locker_id = request.form["locker_id"].strip()
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "").strip()
+
+    if not locker_id.isdigit():
+        flash("Locker ID must be a number.")
+        return redirect(url_for("index"))
+
+    locker_id = int(locker_id)
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    cur.execute("SELECT * FROM users WHERE locker_id=?", (locker_id,))
+    if cur.fetchone():
+        conn.close()
+        flash("That locker ID is already assigned to another user.")
+        return redirect(url_for("index"))
+
+    if username:
+        cur.execute("SELECT id FROM accounts WHERE username=?", (username,))
+        if cur.fetchone():
+            conn.close()
+            flash("That account username is already taken.")
+            return redirect(url_for("index"))
+
+    cur.execute(
+        """
+        INSERT INTO users(name, phone, locker_id, embedding_path, registered)
+        VALUES(?,?,?,?,?)
+        """,
+        (name, phone, locker_id, "", 0)
+    )
+    new_user_id = cur.lastrowid
+
+    # Optionally create a login account for this user right away.
+    if username and password:
+        cur.execute(
+            """
+            INSERT INTO accounts(username, password, role, user_id)
+            VALUES(?,?,?,?)
+            """,
+            (username, generate_password_hash(password), "user", new_user_id)
+        )
+
+    ensure_locker_row(cur, locker_id)
+
+    conn.commit()
+    conn.close()
+
+    return redirect(url_for("index"))
+
+
+@app.route("/create_account/<int:user_id>", methods=["POST"])
+@admin_required
+def create_account(user_id):
+    """Allow the admin to (re)assign login credentials to an existing user
+    who doesn't have an account yet."""
+
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "").strip()
+
+    if not username or not password:
+        flash("Username and password are required.")
+        return redirect(url_for("index"))
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    cur.execute("SELECT id FROM users WHERE id=?", (user_id,))
+    if cur.fetchone() is None:
+        conn.close()
+        flash("User not found.")
+        return redirect(url_for("index"))
+
+    cur.execute("SELECT id FROM accounts WHERE username=?", (username,))
+    if cur.fetchone():
+        conn.close()
+        flash("That account username is already taken.")
+        return redirect(url_for("index"))
+
+    cur.execute("SELECT id FROM accounts WHERE user_id=?", (user_id,))
+    existing = cur.fetchone()
+
+    if existing:
+        cur.execute(
+            "UPDATE accounts SET username=?, password=? WHERE user_id=?",
+            (username, generate_password_hash(password), user_id)
+        )
+    else:
+        cur.execute(
+            """
+            INSERT INTO accounts(username, password, role, user_id)
+            VALUES(?,?,?,?)
+            """,
+            (username, generate_password_hash(password), "user", user_id)
+        )
+
+    conn.commit()
+    conn.close()
+
+    return redirect(url_for("index"))
+
+
+@app.route("/delete/<int:user_id>")
+@admin_required
+def delete_user(user_id):
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    cur.execute("SELECT embedding_path FROM users WHERE id=?", (user_id,))
+    row = cur.fetchone()
+
+    if row:
+        path = row["embedding_path"]
+        if path and os.path.exists(path):
+            os.remove(path)
+
+    cur.execute("DELETE FROM accounts WHERE user_id=?", (user_id,))
+    cur.execute("DELETE FROM users WHERE id=?", (user_id,))
+
+    conn.commit()
+    conn.close()
+
+    return redirect(url_for("index"))
+
+
+@app.route("/register_face/<int:user_id>")
+@admin_required
+def register_face(user_id):
+
+    register_user(user_id)
+
+    return redirect(url_for("index"))
+
+
+@app.route("/update_face/<int:user_id>")
+@admin_required
+def update_face(user_id):
+
+    register_user(user_id)
+
+    return redirect(url_for("index"))
+
+
+# ==================================================
+# ADMIN: LOCKER CONTROL PAGE
+# View every locker's current status + logs, open/close any of them.
+# ==================================================
+
+@app.route("/lockers")
+@admin_required
+def locker_control():
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    # Make sure every user's locker has a tracked row, in case a user
+    # was added before a lockers row existed for it.
+    cur.execute("SELECT locker_id FROM users")
+    for row in cur.fetchall():
+        ensure_locker_row(cur, row["locker_id"])
+    conn.commit()
+
+    cur.execute(
+        """
+        SELECT
+            l.locker_id,
+            l.status,
+            l.last_changed_by,
+            l.last_changed_at,
+            u.name AS owner_name
+        FROM lockers l
+        LEFT JOIN users u ON u.locker_id = l.locker_id
+        ORDER BY l.locker_id ASC
+        """
+    )
+    lockers = cur.fetchall()
+
+    cur.execute(
+        """
+        SELECT username, locker_id, action, created_at
+        FROM logs
+        ORDER BY created_at DESC
+        LIMIT 100
+        """
+    )
+    logs = cur.fetchall()
+
+    conn.close()
+
+    return render_template(
+        "lockers.html",
+        lockers=lockers,
+        logs=logs
+    )
+
+
+@app.route("/api/lockers_status")
+@admin_required
+def api_lockers_status():
+    """JSON snapshot of every locker + recent logs, polled by the
+    /lockers page's JavaScript so it can update live without a manual
+    page reload (e.g. when someone closes a locker with the physical
+    button, which the browser has no other way of finding out about)."""
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    cur.execute(
+        """
+        SELECT
+            l.locker_id,
+            l.status,
+            l.last_changed_by,
+            l.last_changed_at,
+            u.name AS owner_name
+        FROM lockers l
+        LEFT JOIN users u ON u.locker_id = l.locker_id
+        ORDER BY l.locker_id ASC
+        """
+    )
+    lockers = [dict(row) for row in cur.fetchall()]
+    for row in lockers:
+        row["last_changed_at_vn"] = vn_time(row["last_changed_at"])
+
+    cur.execute(
+        """
+        SELECT username, locker_id, action, created_at
+        FROM logs
+        ORDER BY created_at DESC
+        LIMIT 100
+        """
+    )
+    logs = [dict(row) for row in cur.fetchall()]
+    for row in logs:
+        row["created_at_vn"] = vn_time(row["created_at"])
+
+    conn.close()
+
+    return {"lockers": lockers, "logs": logs}
+
+
+# ==================================================
+# USER DASHBOARD
+# A logged-in user only ever sees/controls their own locker.
+# ==================================================
+
+@app.route("/dashboard")
+@login_required
+def user_dashboard():
+
+    if session.get("role") == "admin":
+        return redirect(url_for("index"))
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    cur.execute(
+        "SELECT * FROM users WHERE id=?",
+        (session.get("user_id"),)
+    )
+    user = cur.fetchone()
+
+    locker = None
+    logs = []
+
+    if user:
+        ensure_locker_row(cur, user["locker_id"])
+        conn.commit()
+
+        cur.execute(
+            "SELECT * FROM lockers WHERE locker_id=?",
+            (user["locker_id"],)
+        )
+        locker = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT action, created_at
+            FROM logs
+            WHERE locker_id=?
+            ORDER BY created_at DESC
+            LIMIT 20
+            """,
+            (user["locker_id"],)
+        )
+        logs = cur.fetchall()
+
+    conn.close()
+
+    return render_template(
+        "user_dashboard.html",
+        user=user,
+        locker=locker,
+        logs=logs
+    )
+
+
+@app.route("/api/my_locker_status")
+@login_required
+def api_my_locker_status():
+    """JSON snapshot of the logged-in user's own locker + recent
+    activity, polled by /dashboard's JavaScript so it updates live
+    without a manual reload (e.g. when they close the locker with the
+    physical button instead of the website button)."""
+
+    if session.get("role") == "admin":
+        return {"error": "not applicable for admin"}, 400
+
+    conn = get_db()
+    cur = conn.cursor()
+
+    cur.execute(
+        "SELECT * FROM users WHERE id=?",
+        (session.get("user_id"),)
+    )
+    user = cur.fetchone()
+
+    if not user:
+        conn.close()
+        return {"locker": None, "logs": []}
+
+    ensure_locker_row(cur, user["locker_id"])
+    conn.commit()
+
+    cur.execute(
+        "SELECT * FROM lockers WHERE locker_id=?",
+        (user["locker_id"],)
+    )
+    locker = dict(cur.fetchone())
+    locker["last_changed_at_vn"] = vn_time(locker["last_changed_at"])
+
+    cur.execute(
+        """
+        SELECT action, created_at
+        FROM logs
+        WHERE locker_id=?
+        ORDER BY created_at DESC
+        LIMIT 20
+        """,
+        (user["locker_id"],)
+    )
+    logs = [dict(row) for row in cur.fetchall()]
+    for row in logs:
+        row["created_at_vn"] = vn_time(row["created_at"])
+
+    conn.close()
+
+    return {"locker": locker, "logs": logs}
+
+
+if __name__ == "__main__":
+
+    app.run(
+        host="0.0.0.0",
+        port=5000,
+        debug=True
+    )

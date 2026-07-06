@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Face Locker &mdash; Login</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.6.0/css/all.min.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-void:        #070b14;
+            --bg-deep:        #0b1220;
+            --bg-panel:       #111a2c;
+            --line:           #1d2940;
+            --text-hi:        #eaf2ff;
+            --text-mid:       #8fa3c4;
+            --text-dim:       #5b6c8c;
+            --cyan:           #22d3ee;
+            --cyan-dim:       #0e6577;
+            --cyan-glow:      rgba(34, 211, 238, 0.35);
+            --red:            #fb5d5d;
+            --mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+            --sans: 'Inter', system-ui, -apple-system, sans-serif;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: var(--sans);
+            background: var(--bg-void);
+            background-image:
+                radial-gradient(circle at 15% 0%, rgba(34,211,238,0.07), transparent 45%),
+                radial-gradient(circle at 85% 100%, rgba(244,183,64,0.05), transparent 40%);
+            color: var(--text-mid);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .login-card {
+            width: 100%;
+            max-width: 380px;
+            background: linear-gradient(180deg, var(--bg-panel), var(--bg-deep));
+            border: 1px solid var(--line);
+            border-radius: 14px;
+            padding: 38px 32px;
+            position: relative;
+            overflow: hidden;
+        }
+        .login-card::before {
+            content: '';
+            position: absolute;
+            inset: 0;
+            background: repeating-linear-gradient(
+                180deg,
+                rgba(34,211,238,0.025) 0px,
+                rgba(34,211,238,0.025) 1px,
+                transparent 1px,
+                transparent 3px
+            );
+            pointer-events: none;
+        }
+        .login-head {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 14px;
+            margin-bottom: 28px;
+            position: relative;
+            z-index: 1;
+        }
+        .logo {
+            width: 56px;
+            height: 56px;
+            background: var(--bg-deep);
+            border: 1px solid var(--cyan-dim);
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 22px;
+            color: var(--cyan);
+            box-shadow: 0 0 0 1px rgba(34,211,238,0.1), 0 0 24px var(--cyan-glow);
+        }
+        .login-head h1 {
+            font-family: var(--mono);
+            font-size: 17px;
+            color: var(--text-hi);
+            letter-spacing: 1px;
+            text-align: center;
+        }
+        .login-head p {
+            font-family: var(--mono);
+            font-size: 11.5px;
+            color: var(--text-dim);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+        .form-group {
+            margin-bottom: 18px;
+            position: relative;
+            z-index: 1;
+        }
+        .form-group label {
+            display: block;
+            font-family: var(--mono);
+            font-size: 11px;
+            color: var(--text-dim);
+            text-transform: uppercase;
+            letter-spacing: 0.8px;
+            margin-bottom: 7px;
+        }
+        .form-group input {
+            width: 100%;
+            background: var(--bg-deep);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 11px 13px;
+            color: var(--text-hi);
+            font-family: var(--sans);
+            font-size: 14px;
+            outline: none;
+            transition: border-color 0.2s;
+        }
+        .form-group input:focus {
+            border-color: var(--cyan-dim);
+        }
+        .btn-login {
+            width: 100%;
+            background: rgba(34,211,238,0.12);
+            border: 1px solid var(--cyan-dim);
+            color: var(--cyan);
+            font-family: var(--mono);
+            font-weight: 600;
+            font-size: 13.5px;
+            letter-spacing: 0.8px;
+            text-transform: uppercase;
+            padding: 12px;
+            border-radius: 8px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            margin-top: 6px;
+            position: relative;
+            z-index: 1;
+            transition: background 0.2s;
+        }
+        .btn-login:hover { background: rgba(34,211,238,0.22); }
+        .flash {
+            background: rgba(251, 93, 93, 0.1);
+            border: 1px solid rgba(251, 93, 93, 0.3);
+            color: var(--red);
+            font-family: var(--mono);
+            font-size: 12.5px;
+            padding: 10px 14px;
+            border-radius: 8px;
+            margin-bottom: 18px;
+            position: relative;
+            z-index: 1;
+        }
+    </style>
+</head>
+<body>
+    <div class="login-card">
+        <div class="login-head">
+            <div class="logo"><i class="fas fa-lock"></i></div>
+            <div>
+                <h1>SMART FACE LOCKER</h1>
+                <p>Secure Sign In</p>
+            </div>
+        </div>
+
+        {% with messages = get_flashed_messages() %}
+            {% if messages %}
+                {% for message in messages %}
+                    <div class="flash"><i class="fas fa-triangle-exclamation"></i> {{ message }}</div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+
+        <form method="POST" action="/login">
+            <div class="form-group">
+                <label>Username</label>
+                <input type="text" name="username" required autofocus placeholder="username">
+            </div>
+            <div class="form-group">
+                <label>Password</label>
+                <input type="password" name="password" required placeholder="&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;">
+            </div>
+            <button class="btn-login" type="submit">
+                <i class="fas fa-right-to-bracket"></i> Sign In
+            </button>
+        </form>
+    </div>
+</body>
+</html>

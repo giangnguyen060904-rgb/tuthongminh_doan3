@@ -1,0 +1,202 @@
+import cv2
+import numpy as np
+import sqlite3
+import time
+import os
+import requests
+
+from insightface.app import FaceAnalysis
+
+# ==========================
+# FLASK API (single owner of the UART port)
+# nhandien.py no longer opens /dev/ttyUSB0 itself. Only one process can
+# hold that serial port, and serversql.py already owns it (it has the
+# background thread listening for physical button presses). So instead
+# of writing to UART directly, this script asks Flask to do it.
+# ==========================
+
+FLASK_BASE_URL = "http://127.0.0.1:5000"
+
+# ==========================
+# ArcFace
+# ==========================
+
+app = FaceAnalysis(name="buffalo_s")
+app.prepare(
+    ctx_id=-1,
+    det_size=(160, 160)
+)
+
+# ==========================
+# Load database
+# ==========================
+
+known_faces = []
+
+conn = sqlite3.connect("locker.db")
+cur = conn.cursor()
+
+cur.execute("""
+SELECT
+    id,
+    name,
+    locker_id,
+    embedding_path
+FROM users
+WHERE registered=1
+""")
+
+rows = cur.fetchall()
+
+for row in rows:
+
+    user_id = row[0]
+    name = row[1]
+    locker_id = row[2]
+    path = row[3]
+
+    if not os.path.exists(path):
+        continue
+
+    emb = np.load(path)
+
+    known_faces.append({
+        "id": user_id,
+        "name": name,
+        "locker": locker_id,
+        "embedding": emb
+    })
+
+conn.close()
+
+print("Loaded:", len(known_faces))
+
+# ==========================
+# Cosine Similarity
+# ==========================
+
+def cosine_similarity(a, b):
+
+    return np.dot(a, b) / (
+        np.linalg.norm(a) *
+        np.linalg.norm(b)
+    )
+
+
+def request_open_locker(locker_id, name):
+    """Ask Flask to open the locker. Flask is the only process allowed
+    to talk to the STM32, and it also writes the log entry + updates
+    the lockers table — this script doesn't touch the DB for that
+    anymore, to avoid two processes racing on the same log/status."""
+
+    try:
+
+        resp = requests.post(
+            f"{FLASK_BASE_URL}/api/face_open/{locker_id}",
+            data={"name": name},
+            timeout=2
+        )
+
+        if resp.status_code == 200:
+            print(f"OPEN LOCKER {locker_id} (via Flask) - logged")
+        else:
+            print(f"Flask rejected open request: {resp.status_code} {resp.text}")
+
+    except Exception as e:
+
+        print("Could not reach Flask API:", e)
+
+
+# ==========================
+# Camera
+# ==========================
+
+cap = cv2.VideoCapture(0)
+
+last_send = 0
+
+while True:
+
+    ret, frame = cap.read()
+
+    if not ret:
+        print("Camera error")
+        break
+
+    faces = app.get(frame)
+
+    if len(faces) > 0:
+
+        face = max(
+            faces,
+            key=lambda f:
+            (f.bbox[2] - f.bbox[0]) *
+            (f.bbox[3] - f.bbox[1])
+        )
+
+        emb = face.embedding
+
+        best_score = -1
+        best_user = None
+
+        for user in known_faces:
+
+            score = cosine_similarity(
+                emb,
+                user["embedding"]
+            )
+
+            if score > best_score:
+
+                best_score = score
+                best_user = user
+
+        box = face.bbox.astype(int)
+
+        x1, y1, x2, y2 = box
+
+        if best_score > 0.45:
+
+            name = best_user["name"]
+            locker = best_user["locker"]
+            color = (0, 255, 0)
+
+            if time.time() - last_send > 5:
+
+                request_open_locker(locker, name)
+                last_send = time.time()
+
+        else:
+
+            name = "Unknown"
+            locker = "-"
+            color = (0, 0, 255)
+
+        cv2.rectangle(
+            frame,
+            (x1, y1),
+            (x2, y2),
+            color,
+            2
+        )
+
+        cv2.putText(
+            frame,
+            f"{name} {best_score:.2f}",
+            (x1, y1 - 10),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            color,
+            2
+        )
+
+    cv2.imshow(
+        "Face Recognition",
+        frame
+    )
+
+    if cv2.waitKey(1) == 27:
+        break
+
+cap.release()
+cv2.destroyAllWindows()

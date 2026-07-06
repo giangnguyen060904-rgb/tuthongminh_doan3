@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Face Locker &mdash; My Locker</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.6.0/css/all.min.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-void:        #070b14;
+            --bg-deep:        #0b1220;
+            --bg-panel:       #111a2c;
+            --bg-panel-2:     #0e1626;
+            --line:           #1d2940;
+            --line-soft:      #16213a;
+            --text-hi:        #eaf2ff;
+            --text-mid:       #8fa3c4;
+            --text-dim:       #5b6c8c;
+            --cyan:           #22d3ee;
+            --cyan-dim:       #0e6577;
+            --cyan-glow:      rgba(34, 211, 238, 0.35);
+            --amber:          #f4b740;
+            --red:            #fb5d5d;
+            --green:          #34e3a1;
+            --mono: 'JetBrains Mono', 'SFMono-Regular', Consolas, monospace;
+            --sans: 'Inter', system-ui, -apple-system, sans-serif;
+        }
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: var(--sans);
+            background: var(--bg-void);
+            background-image:
+                radial-gradient(circle at 15% 0%, rgba(34,211,238,0.07), transparent 45%),
+                radial-gradient(circle at 85% 100%, rgba(244,183,64,0.05), transparent 40%);
+            color: var(--text-mid);
+            min-height: 100vh;
+        }
+        .container { max-width: 760px; margin: 0 auto; padding: 28px 24px 80px; }
+
+        .header {
+            position: relative;
+            background: linear-gradient(180deg, var(--bg-panel), var(--bg-deep));
+            border: 1px solid var(--line);
+            color: var(--text-hi);
+            padding: 24px 30px;
+            border-radius: 14px;
+            margin-bottom: 24px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            overflow: hidden;
+            flex-wrap: wrap;
+            gap: 14px;
+        }
+        .header::before {
+            content: '';
+            position: absolute; inset: 0;
+            background: repeating-linear-gradient(180deg, rgba(34,211,238,0.025) 0px, rgba(34,211,238,0.025) 1px, transparent 1px, transparent 3px);
+            pointer-events: none;
+        }
+        .header-left { display: flex; align-items: center; gap: 16px; position: relative; z-index: 1; }
+        .logo {
+            width: 50px; height: 50px;
+            background: var(--bg-deep);
+            border: 1px solid var(--cyan-dim);
+            border-radius: 10px;
+            display: flex; align-items: center; justify-content: center;
+            font-size: 20px; color: var(--cyan);
+            box-shadow: 0 0 0 1px rgba(34,211,238,0.1), 0 0 24px var(--cyan-glow);
+        }
+        .header h1 { font-family: var(--mono); font-size: 18px; letter-spacing: 1px; }
+        .header p { font-family: var(--mono); color: var(--text-dim); font-size: 12px; margin-top: 3px; text-transform: uppercase; }
+        .pill {
+            font-family: var(--mono);
+            padding: 9px 16px;
+            border-radius: 8px;
+            font-size: 12.5px; font-weight: 600; letter-spacing: 0.8px;
+            text-decoration: none;
+            position: relative; z-index: 1;
+            display: inline-flex; align-items: center; gap: 8px;
+        }
+        .pill-red { background: rgba(251,93,93,0.08); border: 1px solid rgba(251,93,93,0.3); color: var(--red); }
+
+        .locker-hero {
+            background: var(--bg-panel);
+            border: 1px solid var(--line);
+            border-radius: 16px;
+            padding: 38px 32px;
+            text-align: center;
+            margin-bottom: 22px;
+        }
+        .locker-hero .greet { font-family: var(--sans); font-size: 14.5px; color: var(--text-dim); margin-bottom: 4px; }
+        .locker-hero .name { font-family: var(--sans); font-size: 20px; font-weight: 700; color: var(--text-hi); margin-bottom: 22px; }
+        .locker-hero .locker-id-big { font-family: var(--mono); font-size: 13px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 1px; margin-bottom: 6px; }
+        .locker-hero .locker-num { font-family: var(--mono); font-size: 54px; font-weight: 800; color: var(--cyan); line-height: 1; margin-bottom: 18px; text-shadow: 0 0 30px var(--cyan-glow); }
+
+        .status-badge {
+            font-family: var(--mono);
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: 1px;
+            text-transform: uppercase;
+            padding: 9px 20px;
+            border-radius: 999px;
+            display: inline-flex; align-items: center; gap: 8px;
+            margin-bottom: 28px;
+        }
+        .status-badge.open { background: rgba(244,183,64,0.12); color: var(--amber); border: 1px solid rgba(244,183,64,0.3); }
+        .status-badge.closed { background: rgba(52,227,161,0.1); color: var(--green); border: 1px solid rgba(52,227,161,0.3); }
+
+        .hero-actions { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; }
+        .btn-big {
+            font-family: var(--mono);
+            font-weight: 700;
+            font-size: 14px;
+            letter-spacing: 0.8px;
+            padding: 16px 30px;
+            border-radius: 12px;
+            text-decoration: none;
+            display: inline-flex; align-items: center; gap: 10px;
+            min-width: 160px;
+            justify-content: center;
+        }
+        .btn-open-big { background: rgba(244,183,64,0.12); color: var(--amber); border: 1px solid rgba(244,183,64,0.35); }
+        .btn-open-big:hover { background: rgba(244,183,64,0.22); }
+        .btn-close-big { background: rgba(52,227,161,0.1); color: var(--green); border: 1px solid rgba(52,227,161,0.35); }
+        .btn-close-big:hover { background: rgba(52,227,161,0.2); }
+
+        .panel {
+            background: var(--bg-panel);
+            border: 1px solid var(--line);
+            border-radius: 14px;
+            padding: 24px 26px;
+        }
+        .panel-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+        .panel-head h2 { font-family: var(--mono); font-size: 14px; color: var(--text-hi); display: flex; align-items: center; gap: 9px; }
+
+        table { width: 100%; border-collapse: collapse; }
+        thead th { font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--text-dim); text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+        tbody td { padding: 11px 12px; border-bottom: 1px solid var(--line-soft); font-size: 13px; color: var(--text-mid); }
+        .action-tag { font-family: var(--mono); font-size: 11px; font-weight: 700; padding: 4px 9px; border-radius: 6px; letter-spacing: 0.5px; }
+        .action-tag.OPEN { background: rgba(244,183,64,0.12); color: var(--amber); }
+        .action-tag.CLOSE { background: rgba(52,227,161,0.1); color: var(--green); }
+        .empty-row td { text-align: center; padding: 30px 20px; color: var(--text-dim); font-family: var(--mono); font-size: 13px; }
+
+        .no-locker {
+            text-align: center;
+            font-family: var(--mono);
+            color: var(--text-dim);
+            padding: 40px 20px;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+
+        <div class="header">
+            <div class="header-left">
+                <div class="logo"><i class="fas fa-lock"></i></div>
+                <div>
+                    <h1>MY LOCKER</h1>
+                    <p>Smart Face Locker &middot; User Portal</p>
+                </div>
+            </div>
+            <a href="{{ url_for('logout') }}" class="pill pill-red"><i class="fas fa-right-from-bracket"></i> LOGOUT</a>
+        </div>
+
+        {% if user %}
+        <div class="locker-hero">
+            <div class="greet">Welcome back,</div>
+            <div class="name">{{ user['name'] }}</div>
+
+            <div class="locker-id-big">Your Locker</div>
+            <div class="locker-num">#{{ user['locker_id'] }}</div>
+
+            <div id="locker-status-badge">
+                {% if locker and locker['status'] == 'open' %}
+                    <div class="status-badge open"><i class="fas fa-lock-open"></i> Currently Open</div>
+                {% else %}
+                    <div class="status-badge closed"><i class="fas fa-lock"></i> Currently Closed</div>
+                {% endif %}
+            </div>
+
+            <div class="hero-actions">
+                <a class="btn-big btn-open-big" href="{{ url_for('open_locker', locker_id=user['locker_id']) }}">
+                    <i class="fas fa-lock-open"></i> Open Locker
+                </a>
+                <a class="btn-big btn-close-big" href="{{ url_for('close_locker', locker_id=user['locker_id']) }}">
+                    <i class="fas fa-lock"></i> Close Locker
+                </a>
+            </div>
+        </div>
+
+        <div class="panel">
+            <div class="panel-head">
+                <h2><i class="fas fa-clock-rotate-left"></i> Recent Activity</h2>
+            </div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Action</th>
+                        <th>Timestamp</th>
+                    </tr>
+                </thead>
+                <tbody id="logs-tbody">
+                    {% for log in logs %}
+                    <tr>
+                        <td><span class="action-tag {{ log['action'] }}">{{ log['action'] }}</span></td>
+                        <td>{{ log['created_at'] | vn_time }}</td>
+                    </tr>
+                    {% else %}
+                    <tr class="empty-row"><td colspan="2">NO ACTIVITY YET</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <div class="panel">
+            <div class="no-locker">
+                <i class="fas fa-triangle-exclamation" style="font-size: 24px; margin-bottom: 12px; display:block;"></i>
+                No locker is linked to your account yet. Please contact an administrator.
+            </div>
+        </div>
+        {% endif %}
+
+    </div>
+</body>
+</html>
